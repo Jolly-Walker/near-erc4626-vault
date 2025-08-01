@@ -2,40 +2,29 @@ mod mul_div;
 
 use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
 use near_sdk::{
-    env, near_bindgen, AccountId, Gas, NearToken, PanicOnDefault, Promise, PromiseOrValue, PromiseResult
+    env, near_bindgen, AccountId, Gas, NearToken, PanicOnDefault, Promise, PromiseOrValue,
 };
 use near_sdk::json_types::U128;
 use near_contract_standards::fungible_token::{
     core::FungibleTokenCore,
     core_impl::FungibleToken,
     metadata::{FungibleTokenMetadata, FungibleTokenMetadataProvider, FT_METADATA_SPEC},
+    FungibleTokenResolver,
 };
 use near_contract_standards::storage_management::StorageManagement;
-use near_contract_standards::fungible_token::FungibleTokenResolver;
+
 use crate::mul_div::{mul_div, Rounding};
 
 const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(30);
-const NO_DEPOSIT: NearToken = NearToken::from_yoctonear(0);
 
 #[near_bindgen]
 #[derive(BorshDeserialize, BorshSerialize, PanicOnDefault)]
 pub struct ERC4626Vault {
-    /// Shares token (vault shares)
-    pub token: FungibleToken,
-
-    /// Metadata for the shares token
-    metadata: FungibleTokenMetadata,
-
-    /// Underlying asset token (NEP-141)
-    asset: AccountId,
-
-    /// Total assets under management
-    total_assets_internal: u128,
-
-    /// Owner
-    owner: AccountId,
-
-    /// Pause flags
+    pub token: FungibleToken,            // Vault shares (NEP-141)
+    metadata: FungibleTokenMetadata, // Metadata for shares
+    asset: AccountId,                // Underlying asset (NEP-141)
+    total_assets: u128,              // Total managed assets
+    owner: AccountId,                // Vault owner
     deposits_paused: bool,
     withdrawals_paused: bool,
 }
@@ -51,7 +40,7 @@ impl ERC4626Vault {
         icon: Option<String>,
     ) -> Self {
         Self {
-            token: FungibleToken::new(b"s"), // Use "s" as storage prefix
+            token: FungibleToken::new(b"s"),
             metadata: FungibleTokenMetadata {
                 spec: FT_METADATA_SPEC.to_string(),
                 name,
@@ -62,21 +51,20 @@ impl ERC4626Vault {
                 decimals,
             },
             asset,
-            total_assets_internal: 0,
+            total_assets: 0,
             owner: env::predecessor_account_id(),
             deposits_paused: false,
             withdrawals_paused: false,
         }
     }
 
-    /// Returns the underlying asset address
+    // ===== View Functions =====
     pub fn asset(&self) -> AccountId {
         self.asset.clone()
     }
 
-    /// Total managed assets
     pub fn total_assets(&self) -> U128 {
-        self.total_assets_internal.into()
+        U128(self.total_assets)
     }
 
     pub fn convert_to_shares(&self, assets: U128) -> U128 {
@@ -87,8 +75,7 @@ impl ERC4626Vault {
         U128(self.convert_to_assets_internal(shares.0, Rounding::Down))
     }
 
-    /// Max deposit
-    pub fn max_deposit(&self, _receiver: AccountId) -> U128 {
+    pub fn max_deposit(&self) -> U128 {
         if self.deposits_paused {
             U128(0)
         } else {
@@ -96,69 +83,53 @@ impl ERC4626Vault {
         }
     }
 
-    /// Max withdraw
     pub fn max_withdraw(&self, owner: AccountId) -> U128 {
         if self.withdrawals_paused {
-            return U128(0);
+            U128(0)
+        } else {
+            self.convert_to_assets(self.token.ft_balance_of(owner))
         }
-        self.convert_to_assets(U128(self.token.ft_balance_of(owner).0))
     }
 
-    /// Deposit flow
+    // ===== Deposit & Withdraw =====
+
+    /// ✅ Entry point: deposit (calls ft_transfer_call on the FT contract)
     #[payable]
-    pub fn deposit(&mut self, assets: U128, receiver: AccountId) -> Promise {
+    pub fn deposit(&mut self, assets: U128) -> Promise {
         assert!(!self.deposits_paused, "Deposits are paused");
 
-        let shares = self.convert_to_shares(assets).0;
-        self.internal_transfer_assets_from_user(assets, "deposit".to_string(), receiver, shares)
+        // User calls deposit; vault requests the FT contract to transfer tokens
+        Promise::new(self.asset.clone()).function_call(
+            "ft_transfer_call".to_string(),
+            format!(
+                r#"{{"receiver_id": "{}", "amount": "{}", "msg": ""}}"#,
+                env::current_account_id(),
+                assets.0
+            )
+            .into_bytes(),
+            NearToken::from_yoctonear(1), // 1 yoctoNEAR for security
+            GAS_FOR_FT_TRANSFER,
+        )
     }
 
-    /// Redeem flow
+    /// ✅ Entry point: redeem vault shares for underlying assets
     pub fn redeem(&mut self, shares: U128, receiver: AccountId, owner: AccountId) -> Promise {
         assert!(!self.withdrawals_paused, "Withdrawals are paused");
         assert_eq!(env::predecessor_account_id(), owner, "Only owner can redeem");
 
         let assets = self.convert_to_assets(shares).0;
+
+        // Burn shares
         self.token.internal_withdraw(&owner, shares.0);
-        self.total_assets_internal -= assets;
+        self.total_assets -= assets;
 
-        self.internal_transfer_assets_to_user(receiver, assets)
+        // Transfer underlying assets
+        self.internal_transfer_assets(receiver, assets)
     }
 
-    // ========= Internal Helpers =========
+    // ===== Internal Helpers =====
 
-    fn internal_transfer_assets_from_user(
-        &self,
-        assets: U128,
-        msg: String,
-        receiver: AccountId,
-        shares: u128,
-    ) -> Promise {
-        Promise::new(self.asset.clone()).function_call(
-            "ft_transfer_call".to_string(),
-            format!(
-                r#"{{"receiver_id": "{}", "amount": "{}", "msg": "{}"}}"#,
-                env::current_account_id(),
-                assets.0,
-                msg
-            )
-            .into_bytes(),
-            NearToken::from_yoctonear(1),
-            GAS_FOR_FT_TRANSFER,
-        )
-        .then(Promise::new(env::current_account_id()).function_call(
-            "on_ft_receive_callback".to_string(),
-            format!(
-                r#"{{"receiver": "{}", "shares": "{}"}}"#,
-                receiver, shares
-            )
-            .into_bytes(),
-            NO_DEPOSIT,
-            GAS_FOR_FT_TRANSFER,
-        ))
-    }
-
-    fn internal_transfer_assets_to_user(&self, receiver_id: AccountId, amount: u128) -> Promise {
+    fn internal_transfer_assets(&self, receiver_id: AccountId, amount: u128) -> Promise {
         Promise::new(self.asset.clone()).function_call(
             "ft_transfer".to_string(),
             format!(
@@ -173,42 +144,44 @@ impl ERC4626Vault {
 
     fn convert_to_shares_internal(&self, assets: u128, rounding: Rounding) -> u128 {
         let total_supply = self.token.ft_total_supply().0;
-        let total_assets = self.total_assets_internal;
+        let decimals_offset = 0u32;
 
-        // Equivalent to 10 ** decimals_offset
-        let decimals_offset = 0u32; // ERC4626 default offset = 0
         let supply_adj = total_supply + 10u128.pow(decimals_offset);
-        let assets_adj = total_assets + 1;
+        let assets_adj = self.total_assets + 1;
 
         mul_div(assets, supply_adj, assets_adj, rounding)
     }
 
     fn convert_to_assets_internal(&self, shares: u128, rounding: Rounding) -> u128 {
         let total_supply = self.token.ft_total_supply().0;
-        let total_assets = self.total_assets_internal;
-
         let decimals_offset = 0u32;
+
         let supply_adj = total_supply + 10u128.pow(decimals_offset);
-        let assets_adj = total_assets + 1;
+        let assets_adj = self.total_assets + 1;
 
         mul_div(shares, assets_adj, supply_adj, rounding)
     }
 
-    // ========= Callback =========
+    // ===== Auto-deposit via FT transfer =====
 
-    #[private]
-    pub fn on_ft_receive_callback(&mut self, receiver: AccountId, shares: U128) -> bool {
-        if let PromiseResult::Successful(_) = env::promise_result(0) {
-            self.token.internal_deposit(&receiver, shares.0);
-            self.total_assets_internal +=
-                self.convert_to_assets(U128(shares.0)).0;
-            true
-        } else {
-            false
-        }
+    /// Handles deposits when users call `ft_transfer_call` directly on the FT contract
+    pub fn ft_on_transfer(&mut self, sender_id: AccountId, amount: U128, _msg: String) -> U128 {
+        assert_eq!(
+            env::predecessor_account_id(),
+            self.asset,
+            "Only the underlying asset can be deposited"
+        );
+
+        let shares = self.convert_to_shares(amount).0;
+
+        // Mint vault shares to sender
+        self.token.internal_deposit(&sender_id, shares);
+        self.total_assets += amount.0;
+
+        0.into() // Accept all tokens
     }
 
-    // ========= Owner Functions =========
+    // ===== Admin Functions =====
     pub fn set_deposits_paused(&mut self, paused: bool) {
         assert_eq!(env::predecessor_account_id(), self.owner, "Only owner");
         self.deposits_paused = paused;
@@ -218,34 +191,9 @@ impl ERC4626Vault {
         assert_eq!(env::predecessor_account_id(), self.owner, "Only owner");
         self.withdrawals_paused = paused;
     }
-
-    // ========= Owner Functions =========
-        pub fn ft_on_transfer(
-        &mut self,
-        sender_id: AccountId,
-        amount: U128,
-        msg: String,
-    ) -> U128 {
-        assert_eq!(
-            env::predecessor_account_id(),
-            self.asset,
-            "Only the underlying asset can be deposited"
-        );
-
-        // Convert assets to shares
-        let shares = self.convert_to_shares(amount).0;
-
-        // Mint vault shares to the sender
-        self.token.internal_deposit(&sender_id, shares);
-
-        // Increase total assets
-        self.total_assets_internal += amount.0;
-
-        // Accept all tokens (return 0)
-        0.into()
-    }
 }
 
+// ===== Implement Fungible Token Traits for Vault Shares =====
 #[near_bindgen]
 impl FungibleTokenCore for ERC4626Vault {
     #[payable]
@@ -304,10 +252,6 @@ impl StorageManagement for ERC4626Vault {
     ) -> near_contract_standards::storage_management::StorageBalance {
         self.token.storage_withdraw(amount)
     }
-
-    // fn storage_minimum_balance(&self) -> U128 {
-    //     self.token.storage_minimum_balance()
-    // }
 
     fn storage_balance_bounds(
         &self,
