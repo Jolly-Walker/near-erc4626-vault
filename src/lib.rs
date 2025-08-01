@@ -1,10 +1,5 @@
 mod mul_div;
 
-use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
-use near_sdk::{
-    env, near_bindgen, AccountId, Gas, NearToken, PanicOnDefault, Promise, PromiseOrValue,
-};
-use near_sdk::json_types::U128;
 use near_contract_standards::fungible_token::{
     core::FungibleTokenCore,
     core_impl::FungibleToken,
@@ -12,6 +7,11 @@ use near_contract_standards::fungible_token::{
     FungibleTokenResolver,
 };
 use near_contract_standards::storage_management::StorageManagement;
+use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
+use near_sdk::json_types::U128;
+use near_sdk::{
+    env, near_bindgen, AccountId, Gas, NearToken, PanicOnDefault, Promise, PromiseOrValue,
+};
 
 use crate::mul_div::{mul_div, Rounding};
 
@@ -20,7 +20,7 @@ const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(30);
 #[near_bindgen]
 #[derive(BorshDeserialize, BorshSerialize, PanicOnDefault)]
 pub struct ERC4626Vault {
-    pub token: FungibleToken,            // Vault shares (NEP-141)
+    pub token: FungibleToken,        // Vault shares (NEP-141)
     metadata: FungibleTokenMetadata, // Metadata for shares
     asset: AccountId,                // Underlying asset (NEP-141)
     total_assets: u128,              // Total managed assets
@@ -115,7 +115,11 @@ impl ERC4626Vault {
     /// ✅ Entry point: redeem vault shares for underlying assets
     pub fn redeem(&mut self, shares: U128, receiver: AccountId, owner: AccountId) -> Promise {
         assert!(!self.withdrawals_paused, "Withdrawals are paused");
-        assert_eq!(env::predecessor_account_id(), owner, "Only owner can redeem");
+        assert_eq!(
+            env::predecessor_account_id(),
+            owner,
+            "Only owner can redeem"
+        );
 
         let assets = self.convert_to_assets(shares).0;
 
@@ -230,7 +234,8 @@ impl FungibleTokenResolver for ERC4626Vault {
         receiver_id: AccountId,
         amount: U128,
     ) -> U128 {
-        self.token.ft_resolve_transfer(sender_id, receiver_id, amount)
+        self.token
+            .ft_resolve_transfer(sender_id, receiver_id, amount)
     }
 }
 
